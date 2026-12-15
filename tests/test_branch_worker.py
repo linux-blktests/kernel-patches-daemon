@@ -14,8 +14,9 @@ import tempfile
 import unittest
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import git
 
@@ -25,6 +26,7 @@ from freezegun import freeze_time
 from git.exc import GitCommandError
 from kernel_patches_daemon.branch_worker import (
     _is_branch_changed,
+    _reserved_paths,
     _series_already_applied,
     ALREADY_MERGED_LOOKBACK,
     BRANCH_TTL,
@@ -36,6 +38,7 @@ from kernel_patches_daemon.branch_worker import (
     furnish_ci_email_body,
     has_same_base_different_remote,
     HEAD_BASE_SEPARATOR,
+    ReservedPathsError,
     temporary_patch_file,
     UPSTREAM_REMOTE_NAME,
 )
@@ -847,6 +850,166 @@ class TestBranchWorker(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self._gh_mock.method_calls)
         self.assertIsNotNone(pr)
         self.assertEqual(pr, mymunch)
+
+
+class TestReservedPaths(unittest.IsolatedAsyncioTestCase):
+    def test_reserved_paths(self) -> None:
+        self.assertEqual(
+            _reserved_paths(
+                [
+                    ".github/workflows/x.yml",
+                    ".GitHub/actions/a/action.yml",
+                    ".github",
+                    "docs/.github/y",
+                    ".githubx/z",
+                    "block/blk-mq.c",
+                ]
+            ),
+            [
+                ".github/workflows/x.yml",
+                ".GitHub/actions/a/action.yml",
+                ".github",
+            ],
+        )
+
+    def _new_worker(self, repo: git.Repo) -> BranchWorker:
+        worker = BranchWorker.__new__(BranchWorker)
+        worker.repo_local = repo
+        worker.repo_pr_base_branch = "master"
+        return worker
+
+    async def _apply_series(
+        self, initial_files: Dict[str, str], change: Any, series_id: int
+    ) -> Any:
+        with tempfile.TemporaryDirectory() as repo_dir, \
+                tempfile.TemporaryDirectory() as patch_dir:
+            repo = git.Repo.init(repo_dir, initial_branch="master")
+            repo.git.config("user.name", "Test User")
+            repo.git.config("user.email", "test@example.com")
+            repo.git.config("commit.gpgsign", "false")
+            for name, content in initial_files.items():
+                path = Path(repo_dir, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+            repo.git.add("--all")
+            repo.index.commit("base")
+            base_sha = repo.head.commit.hexsha
+
+            source = git.Repo.clone_from(repo_dir, patch_dir)
+            source.git.config("user.name", "Test User")
+            source.git.config("user.email", "test@example.com")
+            source.git.config("commit.gpgsign", "false")
+            change(source)
+            source.git.add("--all")
+            source.index.commit("patch")
+            patch_content = source.git.format_patch("--stdout", f"{base_sha}..HEAD")
+
+            series = MagicMock()
+            series.id = series_id
+            series.get_patch_binary_content = AsyncMock(
+                return_value=patch_content.encode()
+            )
+            worker = self._new_worker(repo)
+            with patch.object(worker, "_update_pr_base_branch"):
+                result = await worker.try_apply_mailbox_series(
+                    f"series-{series_id}", series
+                )
+
+            return (
+                result,
+                base_sha,
+                repo.head.commit.hexsha,
+                repo.is_dirty(untracked_files=True),
+            )
+
+    async def test_try_apply_mailbox_series_accepts_normal_path(self) -> None:
+        def add_normal_file(source: git.Repo) -> None:
+            Path(source.working_tree_dir, "docs", "readme.txt").parent.mkdir(
+                parents=True, exist_ok=True
+            )
+            Path(source.working_tree_dir, "docs", "readme.txt").write_text("docs\n")
+
+        result, base_sha, head_sha, dirty = await self._apply_series(
+            {"README.md": "base\n"}, add_normal_file, 100
+        )
+
+        self.assertEqual(result, (True, None, None))
+        self.assertNotEqual(head_sha, base_sha)
+        self.assertFalse(dirty)
+
+    async def test_try_apply_mailbox_series_rejects_github_file(self) -> None:
+        path = ".github/workflows/evil.yml"
+
+        def add_github_file(source: git.Repo) -> None:
+            filepath = Path(source.working_tree_dir, path)
+            filepath.parent.mkdir(parents=True, exist_ok=True)
+            filepath.write_text("name: evil\n")
+
+        result, base_sha, head_sha, dirty = await self._apply_series(
+            {"README.md": "base\n"}, add_github_file, 101
+        )
+
+        success, error, conflict = result
+        self.assertFalse(success)
+        self.assertIsInstance(error, ReservedPathsError)
+        self.assertEqual(error.paths, [path])
+        self.assertEqual(
+            str(error), "series changes paths reserved for CI files: " + path
+        )
+        self.assertEqual(conflict, path)
+        self.assertEqual(head_sha, base_sha)
+        self.assertFalse(dirty)
+
+    async def test_try_apply_mailbox_series_rejects_rename_into_github(self) -> None:
+        path = ".github/workflows/ci.yml"
+
+        def rename_to_github(source: git.Repo) -> None:
+            destination = Path(source.working_tree_dir, path)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            source.git.mv("ci.yml", path)
+
+        result, base_sha, head_sha, dirty = await self._apply_series(
+            {"ci.yml": "name: ci\n"}, rename_to_github, 102
+        )
+
+        success, error, conflict = result
+        self.assertFalse(success)
+        self.assertIsInstance(error, ReservedPathsError)
+        self.assertEqual(error.paths, [path])
+        self.assertEqual(conflict, path)
+        self.assertEqual(head_sha, base_sha)
+        self.assertFalse(dirty)
+
+    async def test_apply_push_comment_reserved_paths(self) -> None:
+        path = ".github/workflows/evil.yml"
+        error = ReservedPathsError([path])
+        series = munchify(SERIES_DATA)
+        worker = BranchWorker.__new__(BranchWorker)
+        worker.upstream_sha = "deadbeef"
+        worker.try_apply_mailbox_series = AsyncMock(
+            return_value=(False, error, path)
+        )
+        worker._comment_series_pr = AsyncMock(return_value=MagicMock())
+        worker._push_to_origin = AsyncMock()
+
+        with patch(
+            "kernel_patches_daemon.branch_worker._series_already_applied"
+        ) as already_applied, patch(
+            "kernel_patches_daemon.branch_worker.pr_merge_conflict.add"
+        ) as merge_conflict:
+            await worker.apply_push_comment("series-42", series)
+
+        already_applied.assert_not_called()
+        worker._push_to_origin.assert_not_called()
+        merge_conflict.assert_called_once_with(1)
+        worker._comment_series_pr.assert_awaited_once()
+        args, kwargs = worker._comment_series_pr.await_args
+        self.assertEqual(args, (series,))
+        self.assertEqual(kwargs["branch_name"], "series-42")
+        self.assertTrue(kwargs["has_merge_conflict"])
+        self.assertTrue(kwargs["can_create"])
+        self.assertIn("*NOT* updated", kwargs["message"])
+        self.assertIn(path, kwargs["message"])
 
 
 class TestSupportFunctions(unittest.TestCase):

@@ -34,6 +34,7 @@ from typing import (
     Final,
     Generator,
     IO,
+    Iterable,
     List,
     Optional,
     Sequence,
@@ -195,6 +196,21 @@ class NewPRWithNoChangeException(Exception):
             f"No changes between {self.base_branch} and {self.target_branch}, "
             "cannot create PR if there is no change. Was this series/patches recently merged?"
         )
+
+
+class ReservedPathsError(Exception):
+    paths: List[str]
+
+    def __init__(self, paths: List[str]) -> None:
+        self.paths = paths
+        super().__init__(
+            f"series changes paths reserved for CI files: {', '.join(paths)}"
+        )
+
+
+def _reserved_paths(paths: Iterable[str]) -> List[str]:
+    # GitHub runs workflows and local actions from a pull request's merge commit.
+    return [path for path in paths if path.split("/", 1)[0].lower() == ".github"]
 
 
 def get_ci_base(series: Series) -> Dict:
@@ -997,6 +1013,7 @@ class BranchWorker(GithubConnector):
         # prepare it for that.
         self._update_pr_base_branch(self.repo_pr_base_branch)
         self.repo_local.git.checkout("-B", branch_name)
+        base_sha = self.repo_local.head.commit.hexsha
 
         # Apply series
         patch_content = await series.get_patch_binary_content()
@@ -1009,6 +1026,22 @@ class BranchWorker(GithubConnector):
                 )
                 conflict = self.repo_local.git.diff()
                 return (False, e, conflict)
+        changed_paths = self.repo_local.git.diff(
+            "--name-only", "--no-renames", "-z", base_sha, "HEAD"
+        ).split("\0")
+        changed_paths = [path for path in changed_paths if path]
+        reserved_paths = _reserved_paths(changed_paths)
+        if reserved_paths:
+            logger.warning(
+                f"Refusing series {series.id} because it changes paths reserved "
+                f"for CI files: {reserved_paths}"
+            )
+            self.repo_local.git.reset("--hard", base_sha)
+            return (
+                False,
+                ReservedPathsError(reserved_paths),
+                "\n".join(reserved_paths),
+            )
         return (True, None, None)
 
     async def apply_push_comment(
@@ -1020,6 +1053,24 @@ class BranchWorker(GithubConnector):
         )
         success, e, conflict = await self.try_apply_mailbox_series(branch_name, series)
         if not success:
+            if isinstance(e, ReservedPathsError):
+                comment = (
+                    f"{comment}\nPull request is *NOT* updated. {series.web_url} "
+                    f"changes paths that are reserved for CI files:\n```\n"
+                    f"{conflict}\n```\n"
+                )
+                logger.warning(
+                    f"Refusing to update PR for series {series.url} because it "
+                    f"changes reserved CI paths: {conflict}"
+                )
+                pr_merge_conflict.add(1)
+                return await self._comment_series_pr(
+                    series,
+                    message=comment,
+                    branch_name=branch_name,
+                    has_merge_conflict=True,
+                    can_create=True,
+                )
             # The upstream git repo could have raced with patchwork.
             #
             # In other words, patchwork could be reporting a relevant
